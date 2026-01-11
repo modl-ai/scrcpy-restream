@@ -117,20 +117,31 @@ sc_control_forwarder_start(struct sc_control_forwarder *forwarder,
     return true;
 }
 
+// Stop the control forwarder.
+// This function is thread-safe.
 void
 sc_control_forwarder_stop(struct sc_control_forwarder *forwarder) {
     sc_mutex_lock(&forwarder->mutex);
     forwarder->stopped = true;
     sc_mutex_unlock(&forwarder->mutex);
-    
-    // Close server socket to unblock accept()
+
+    // Only interrupt the sockets to wake up any blocking calls (accept/recv).
+    // We DO NOT close them here, and we DO NOT set them to SC_SOCKET_NONE.
+    // The worker thread (run_control_forwarder) responsible for these sockets
+    // will detect the interruption (via the return value of net_accept/net_recv)
+    // and will perform the full cleanup (net_close) when it exits.
+    // This ownership model prevents double-free race conditions.
+
     if (forwarder->server_socket != SC_SOCKET_NONE) {
-        net_close(forwarder->server_socket);
+        if (!net_interrupt(forwarder->server_socket)) {
+            LOGW("Control forwarder: could not interrupt server socket");
+        }
     }
-    
-    // Close client socket to unblock recv()
+
     if (forwarder->client_socket != SC_SOCKET_NONE) {
-        net_close(forwarder->client_socket);
+        if (!net_interrupt(forwarder->client_socket)) {
+            LOGW("Control forwarder: could not interrupt client socket");
+        }
     }
 }
 

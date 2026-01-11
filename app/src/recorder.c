@@ -132,23 +132,10 @@ sc_recorder_write_audio(struct sc_recorder *recorder, AVPacket *packet) {
 
 static bool
 sc_recorder_open_output_file(struct sc_recorder *recorder) {
-    const char *format_name = sc_recorder_get_format_name(recorder->format);
-    assert(format_name);
-    const AVOutputFormat *format = find_muxer(format_name);
-    if (!format) {
-        LOGE("Could not find muxer");
-        return false;
-    }
-
-    recorder->ctx = avformat_alloc_context();
-    if (!recorder->ctx) {
-        LOG_OOM();
-        return false;
-    }
+    LOGI("Recording started to %s file: %s", sc_recorder_get_format_name(recorder->format), recorder->filename);
 
     char *file_url = sc_str_concat("file:", recorder->filename);
     if (!file_url) {
-        avformat_free_context(recorder->ctx);
         return false;
     }
 
@@ -156,27 +143,15 @@ sc_recorder_open_output_file(struct sc_recorder *recorder) {
     free(file_url);
     if (ret < 0) {
         LOGE("Failed to open output file: %s", recorder->filename);
-        avformat_free_context(recorder->ctx);
         return false;
     }
 
-    // contrary to the deprecated API (av_oformat_next()), av_muxer_iterate()
-    // returns (on purpose) a pointer-to-const, but AVFormatContext.oformat
-    // still expects a pointer-to-non-const (it has not be updated accordingly)
-    // <https://github.com/FFmpeg/FFmpeg/commit/0694d8702421e7aff1340038559c438b61bb30dd>
-    recorder->ctx->oformat = (AVOutputFormat *) format;
-
-    av_dict_set(&recorder->ctx->metadata, "comment",
-                "Recorded by scrcpy " SCRCPY_VERSION, 0);
-
-    LOGI("Recording started to %s file: %s", format_name, recorder->filename);
     return true;
 }
 
 static void
 sc_recorder_close_output_file(struct sc_recorder *recorder) {
     avio_close(recorder->ctx->pb);
-    avformat_free_context(recorder->ctx);
 }
 
 static inline bool
@@ -810,7 +785,34 @@ sc_recorder_init(struct sc_recorder *recorder, const char *filename,
         recorder->audio_packet_sink.ops = &audio_ops;
     }
 
+    // Initialize AVFormatContext here to avoid race conditions with the demuxer thread
+    const char *format_name = sc_recorder_get_format_name(recorder->format);
+    assert(format_name);
+    const AVOutputFormat *out_fmt = find_muxer(format_name);
+    if (!out_fmt) {
+        LOGE("Could not find muxer");
+        goto error_mutex_destroy;
+    }
+
+    recorder->ctx = avformat_alloc_context();
+    if (!recorder->ctx) {
+        LOG_OOM();
+        goto error_mutex_destroy;
+    }
+
+    // contrary to the deprecated API (av_oformat_next()), av_muxer_iterate()
+    // returns (on purpose) a pointer-to-const, but AVFormatContext.oformat
+    // still expects a pointer-to-non-const (it has not be updated accordingly)
+    // <https://github.com/FFmpeg/FFmpeg/commit/0694d8702421e7aff1340038559c438b61bb30dd>
+    recorder->ctx->oformat = (AVOutputFormat *) out_fmt;
+
+    av_dict_set(&recorder->ctx->metadata, "comment",
+                "Recorded by scrcpy " SCRCPY_VERSION, 0);
+
     return true;
+
+error_free_context:
+    avformat_free_context(recorder->ctx);
 
 error_mutex_destroy:
     sc_mutex_destroy(&recorder->mutex);
@@ -847,6 +849,9 @@ sc_recorder_join(struct sc_recorder *recorder) {
 
 void
 sc_recorder_destroy(struct sc_recorder *recorder) {
+    if (recorder->ctx) {
+        avformat_free_context(recorder->ctx);
+    }
     sc_cond_destroy(&recorder->cond);
     sc_mutex_destroy(&recorder->mutex);
     free(recorder->filename);
