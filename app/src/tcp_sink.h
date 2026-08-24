@@ -17,24 +17,24 @@ struct sc_tcp_sink_queue SC_VECDEQUE(AVPacket *);
 struct sc_tcp_sink {
     struct sc_packet_sink packet_sink;
     uint16_t port;
-    
+
     sc_socket server_socket;
     sc_socket client_socket;
-    
+
     sc_thread thread;
     sc_mutex mutex;
     sc_cond cond;
-    
+
     bool stopped;
     bool codec_sent;
-    
+
     struct sc_tcp_sink_queue queue;
-    
+
     // Codec information to send on connection
     uint32_t codec_id;
     uint32_t width;
     uint32_t height;
-    
+
     // Cached config packet (SPS/PPS) to send to new clients
     AVPacket *config_packet;
 };

@@ -12,15 +12,15 @@
 
 struct sc_control_forwarder {
     uint16_t port;
-    
+
     sc_socket server_socket;
     sc_socket client_socket;
-    
+
     sc_thread thread;
     sc_mutex mutex;
-    
+
     bool stopped;
-    
+
     struct sc_controller *controller;
 };
 
