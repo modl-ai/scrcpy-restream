@@ -22,6 +22,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include "util/str.h"
+#else
+#include <signal.h>
 #endif
 
 static int
@@ -31,6 +33,11 @@ main_scrcpy(int argc, char *argv[]) {
     // even line buffering (setvbuf() with mode _IOLBF) is not sufficient
     setbuf(stdout, NULL);
     setbuf(stderr, NULL);
+#else
+    // The TCP restream/control sinks write to sockets that clients may close
+    // at any time; without this, such a write kills the process with SIGPIPE
+    // before the recording is finalized
+    signal(SIGPIPE, SIG_IGN);
 #endif
 
     printf("scrcpy " SCRCPY_VERSION

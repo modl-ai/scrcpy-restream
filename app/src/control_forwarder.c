@@ -122,15 +122,17 @@ sc_control_forwarder_stop(struct sc_control_forwarder *forwarder) {
     sc_mutex_lock(&forwarder->mutex);
     forwarder->stopped = true;
     sc_mutex_unlock(&forwarder->mutex);
-    
-    // Close server socket to unblock accept()
+
+    // Only interrupt the sockets to wake up blocking accept()/recv() calls.
+    // The worker thread owns the sockets and performs the net_close() itself:
+    // on macOS/Windows net_close() frees the socket wrapper, so closing here
+    // as well would double-free it (SIGABRT on macOS)
     if (forwarder->server_socket != SC_SOCKET_NONE) {
-        net_close(forwarder->server_socket);
+        net_interrupt(forwarder->server_socket);
     }
-    
-    // Close client socket to unblock recv()
+
     if (forwarder->client_socket != SC_SOCKET_NONE) {
-        net_close(forwarder->client_socket);
+        net_interrupt(forwarder->client_socket);
     }
 }
 
