@@ -237,7 +237,9 @@ run_tcp_sink(void *data) {
 
 static bool
 sc_tcp_sink_packet_sink_open(struct sc_packet_sink *sink_trait,
-                              AVCodecContext *ctx) {
+                              AVCodecContext *ctx,
+                              const struct sc_stream_session *session) {
+    (void) session;
     struct sc_tcp_sink *sink = DOWNCAST(sink_trait);
     
     sc_mutex_lock(&sink->mutex);

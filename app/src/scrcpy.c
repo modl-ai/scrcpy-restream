@@ -62,7 +62,6 @@ struct scrcpy {
     struct sc_video_regulator video_regulator;
     struct sc_tcp_sink tcp_sink;
     struct sc_control_forwarder control_forwarder;
-    struct sc_delay_buffer video_buffer;
 #ifdef HAVE_V4L2
     struct sc_v4l2_sink v4l2_sink;
     struct sc_video_regulator v4l2_regulator;
