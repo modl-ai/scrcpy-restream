@@ -16,6 +16,12 @@
 #define SC_PACKET_FLAG_CONFIG    (UINT64_C(1) << 63)
 #define SC_PACKET_FLAG_KEY_FRAME (UINT64_C(1) << 62)
 
+// Maximum bytes of packets queued for a connected client. A client reading
+// slower than the stream is produced would otherwise grow the queue without
+// bound (the socket send blocks, the demuxer keeps pushing). On overflow the
+// client is kicked; it may reconnect and resume from the live stream.
+#define SC_TCP_SINK_MAX_QUEUE_BYTES (16 * 1024 * 1024)
+
 static AVPacket *
 sc_tcp_sink_packet_ref(const AVPacket *packet) {
     AVPacket *p = av_packet_alloc();
@@ -32,12 +38,14 @@ sc_tcp_sink_packet_ref(const AVPacket *packet) {
     return p;
 }
 
+// Must be called with the sink mutex locked (or after the sink thread ended)
 static void
-sc_tcp_sink_queue_clear(struct sc_tcp_sink_queue *queue) {
-    while (!sc_vecdeque_is_empty(queue)) {
-        AVPacket *p = sc_vecdeque_pop(queue);
+sc_tcp_sink_queue_clear(struct sc_tcp_sink *sink) {
+    while (!sc_vecdeque_is_empty(&sink->queue)) {
+        AVPacket *p = sc_vecdeque_pop(&sink->queue);
         av_packet_free(&p);
     }
+    sink->queue_bytes = 0;
 }
 
 static bool
@@ -95,6 +103,19 @@ sc_tcp_sink_send_packet(struct sc_tcp_sink *sink, const AVPacket *packet) {
     return true;
 }
 
+// Close the current client socket and drop its queued backlog.
+// Only the sink thread may call this (it owns the client socket).
+static void
+sc_tcp_sink_close_client(struct sc_tcp_sink *sink) {
+    sc_mutex_lock(&sink->mutex);
+    if (sink->client_socket != SC_SOCKET_NONE) {
+        net_close(sink->client_socket);
+        sink->client_socket = SC_SOCKET_NONE;
+    }
+    sc_tcp_sink_queue_clear(sink);
+    sc_mutex_unlock(&sink->mutex);
+}
+
 static int
 run_tcp_sink(void *data) {
     struct sc_tcp_sink *sink = data;
@@ -117,15 +138,22 @@ run_tcp_sink(void *data) {
     
     while (!sink->stopped) {
         // Accept a client connection (blocking)
-        sink->client_socket = net_accept(sink->server_socket);
-        if (sink->client_socket == SC_SOCKET_NONE) {
+        sc_socket client = net_accept(sink->server_socket);
+        if (client == SC_SOCKET_NONE) {
             if (sink->stopped) {
                 break;
             }
             LOGW("TCP sink: failed to accept client connection");
             continue;
         }
-        
+
+        // Publish the client socket and drop any backlog queued for a
+        // previous client, so a new client starts from the live stream
+        sc_mutex_lock(&sink->mutex);
+        sink->client_socket = client;
+        sc_tcp_sink_queue_clear(sink);
+        sc_mutex_unlock(&sink->mutex);
+
         LOGI("TCP sink: client connected");
         
         // Send codec info to the new client
@@ -136,8 +164,7 @@ run_tcp_sink(void *data) {
         if (codec_info_available) {
             if (!sc_tcp_sink_send_codec_info(sink)) {
                 LOGW("TCP sink: failed to send codec info, client disconnected");
-                net_close(sink->client_socket);
-                sink->client_socket = SC_SOCKET_NONE;
+                sc_tcp_sink_close_client(sink);
                 continue;
             }
             
@@ -149,8 +176,7 @@ run_tcp_sink(void *data) {
             if (config_pkt) {
                 if (!sc_tcp_sink_send_packet(sink, config_pkt)) {
                     LOGW("TCP sink: failed to send config packet, client disconnected");
-                    net_close(sink->client_socket);
-                    sink->client_socket = SC_SOCKET_NONE;
+                    sc_tcp_sink_close_client(sink);
                     continue;
                 }
                 LOGI("TCP sink: sent cached config packet to new client");
@@ -164,15 +190,13 @@ run_tcp_sink(void *data) {
             sc_mutex_unlock(&sink->mutex);
             
             if (sink->stopped) {
-                net_close(sink->client_socket);
-                sink->client_socket = SC_SOCKET_NONE;
+                sc_tcp_sink_close_client(sink);
                 break;
             }
             
             if (!sc_tcp_sink_send_codec_info(sink)) {
                 LOGW("TCP sink: failed to send codec info, client disconnected");
-                net_close(sink->client_socket);
-                sink->client_socket = SC_SOCKET_NONE;
+                sc_tcp_sink_close_client(sink);
                 continue;
             }
             
@@ -181,8 +205,7 @@ run_tcp_sink(void *data) {
             if (config_pkt) {
                 if (!sc_tcp_sink_send_packet(sink, config_pkt)) {
                     LOGW("TCP sink: failed to send config packet, client disconnected");
-                    net_close(sink->client_socket);
-                    sink->client_socket = SC_SOCKET_NONE;
+                    sc_tcp_sink_close_client(sink);
                     continue;
                 }
                 LOGI("TCP sink: sent cached config packet to new client");
@@ -204,6 +227,8 @@ run_tcp_sink(void *data) {
             }
             
             AVPacket *packet = sc_vecdeque_pop(&sink->queue);
+            assert(sink->queue_bytes >= (size_t) packet->size);
+            sink->queue_bytes -= packet->size;
             sc_mutex_unlock(&sink->mutex);
             
             if (!sc_tcp_sink_send_packet(sink, packet)) {
@@ -215,21 +240,17 @@ run_tcp_sink(void *data) {
         }
         
         // Client disconnected or stopped
-        if (sink->client_socket != SC_SOCKET_NONE) {
-            net_close(sink->client_socket);
-            sink->client_socket = SC_SOCKET_NONE;
-        }
+        sc_tcp_sink_close_client(sink);
     }
     
     // Cleanup
     sc_mutex_lock(&sink->mutex);
-    sc_tcp_sink_queue_clear(&sink->queue);
-    sc_mutex_unlock(&sink->mutex);
-    
+    sc_tcp_sink_queue_clear(sink);
     if (sink->server_socket != SC_SOCKET_NONE) {
         net_close(sink->server_socket);
         sink->server_socket = SC_SOCKET_NONE;
     }
+    sc_mutex_unlock(&sink->mutex);
     
     LOGD("TCP sink thread ended");
     return 0;
@@ -308,13 +329,26 @@ sc_tcp_sink_packet_sink_push(struct sc_packet_sink *sink_trait,
         return true;
     }
     
+    // A client that reads too slowly (or not at all) blocks the sink thread
+    // in send() while packets accumulate here. Kick it rather than growing
+    // without bound; it may reconnect and resume from the live stream.
+    if (sink->queue_bytes + (size_t) packet->size
+            > SC_TCP_SINK_MAX_QUEUE_BYTES) {
+        LOGW("TCP sink: queue full (%zu bytes), kicking slow client",
+             sink->queue_bytes);
+        sc_tcp_sink_queue_clear(sink);
+        net_interrupt(sink->client_socket);
+        sc_mutex_unlock(&sink->mutex);
+        return true;
+    }
+
     AVPacket *pkt = sc_tcp_sink_packet_ref(packet);
     if (!pkt) {
         LOG_OOM();
         sc_mutex_unlock(&sink->mutex);
         return false;
     }
-    
+
     bool ok = sc_vecdeque_push(&sink->queue, pkt);
     if (!ok) {
         LOG_OOM();
@@ -322,10 +356,11 @@ sc_tcp_sink_packet_sink_push(struct sc_packet_sink *sink_trait,
         sc_mutex_unlock(&sink->mutex);
         return false;
     }
-    
+    sink->queue_bytes += pkt->size;
+
     sc_cond_signal(&sink->cond);
     sc_mutex_unlock(&sink->mutex);
-    
+
     return true;
 }
 
@@ -337,6 +372,7 @@ sc_tcp_sink_init(struct sc_tcp_sink *sink, uint16_t port) {
     sink->stopped = false;
     sink->codec_sent = false;
     sink->config_packet = NULL;
+    sink->queue_bytes = 0;
     
     bool ok = sc_mutex_init(&sink->mutex);
     if (!ok) {
@@ -378,17 +414,18 @@ sc_tcp_sink_stop(struct sc_tcp_sink *sink) {
     sc_mutex_lock(&sink->mutex);
     sink->stopped = true;
     sc_cond_signal(&sink->cond);
-    sc_mutex_unlock(&sink->mutex);
-    
-    // Interrupt server socket to unblock accept()
+
+    // Interrupt (never close: the sink thread owns and closes the sockets)
+    // to unblock accept()/send(). Under the mutex so the sockets cannot be
+    // concurrently closed and freed by the sink thread.
     if (sink->server_socket != SC_SOCKET_NONE) {
         net_interrupt(sink->server_socket);
     }
-    
-    // Interrupt client socket to unblock send()
+
     if (sink->client_socket != SC_SOCKET_NONE) {
         net_interrupt(sink->client_socket);
     }
+    sc_mutex_unlock(&sink->mutex);
 }
 
 void
@@ -398,7 +435,7 @@ sc_tcp_sink_join(struct sc_tcp_sink *sink) {
 
 void
 sc_tcp_sink_destroy(struct sc_tcp_sink *sink) {
-    sc_tcp_sink_queue_clear(&sink->queue);
+    sc_tcp_sink_queue_clear(sink);
     
     // Free cached config packet
     if (sink->config_packet) {

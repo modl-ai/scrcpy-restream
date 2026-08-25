@@ -27,8 +27,9 @@ struct sc_tcp_sink {
     
     bool stopped;
     bool codec_sent;
-    
+
     struct sc_tcp_sink_queue queue;
+    size_t queue_bytes;
     
     // Codec information to send on connection
     uint32_t codec_id;
