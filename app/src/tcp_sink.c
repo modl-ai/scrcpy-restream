@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "control_msg.h"
+#include "controller.h"
 #include "util/binary.h"
 #include "util/log.h"
 
@@ -152,9 +154,26 @@ run_tcp_sink(void *data) {
         sc_mutex_lock(&sink->mutex);
         sink->client_socket = client;
         sc_tcp_sink_queue_clear(sink);
+        struct sc_controller *controller = sink->controller;
         sc_mutex_unlock(&sink->mutex);
 
         LOGI("TCP sink: client connected");
+
+        // Request a video reset so the client receives a fresh keyframe
+        // immediately. Without this it can only start decoding at the next
+        // periodic keyframe, which on a static screen may never come (some
+        // encoders do not repeat frames, so the frame-count-based keyframe
+        // interval stalls with the content).
+        if (controller) {
+            struct sc_control_msg msg = {
+                .type = SC_CONTROL_MSG_TYPE_RESET_VIDEO,
+            };
+            if (sc_controller_push_msg(controller, &msg)) {
+                LOGI("TCP sink: requested video reset for new client");
+            } else {
+                LOGW("TCP sink: could not request video reset");
+            }
+        }
         
         // Send codec info to the new client
         sc_mutex_lock(&sink->mutex);
@@ -367,6 +386,7 @@ sc_tcp_sink_packet_sink_push(struct sc_packet_sink *sink_trait,
 bool
 sc_tcp_sink_init(struct sc_tcp_sink *sink, uint16_t port) {
     sink->port = port;
+    sink->controller = NULL;
     sink->server_socket = SC_SOCKET_NONE;
     sink->client_socket = SC_SOCKET_NONE;
     sink->stopped = false;
@@ -396,6 +416,14 @@ sc_tcp_sink_init(struct sc_tcp_sink *sink, uint16_t port) {
     sink->packet_sink.ops = &ops;
     
     return true;
+}
+
+void
+sc_tcp_sink_set_controller(struct sc_tcp_sink *sink,
+                           struct sc_controller *controller) {
+    sc_mutex_lock(&sink->mutex);
+    sink->controller = controller;
+    sc_mutex_unlock(&sink->mutex);
 }
 
 bool

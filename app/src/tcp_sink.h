@@ -14,10 +14,16 @@
 
 struct sc_tcp_sink_queue SC_VECDEQUE(AVPacket *);
 
+struct sc_controller;
+
 struct sc_tcp_sink {
     struct sc_packet_sink packet_sink;
     uint16_t port;
-    
+
+    // Used to request a video reset (fresh keyframe) when a client connects;
+    // may be NULL if control is disabled
+    struct sc_controller *controller;
+
     sc_socket server_socket;
     sc_socket client_socket;
     
@@ -45,6 +51,10 @@ sc_tcp_sink_init(struct sc_tcp_sink *sink, uint16_t port);
 
 bool
 sc_tcp_sink_start(struct sc_tcp_sink *sink);
+
+void
+sc_tcp_sink_set_controller(struct sc_tcp_sink *sink,
+                           struct sc_controller *controller);
 
 void
 sc_tcp_sink_stop(struct sc_tcp_sink *sink);

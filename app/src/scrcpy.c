@@ -776,7 +776,13 @@ aoa_complete:
             goto end;
         }
         controller_started = true;
-        
+
+        if (tcp_sink_started) {
+            // Let the tcp sink request a video reset (fresh keyframe) when a
+            // client connects
+            sc_tcp_sink_set_controller(&s->tcp_sink, &s->controller);
+        }
+
         // Start control forwarder if requested
         if (options->tcp_control_forwarding_port) {
             if (!sc_control_forwarder_init(&s->control_forwarder,
@@ -1057,6 +1063,15 @@ end:
         sc_screen_destroy(&s->screen);
     }
 
+    // Join the tcp sink before destroying the controller: its thread may
+    // push a video reset message on client connect
+    if (tcp_sink_started) {
+        sc_tcp_sink_join(&s->tcp_sink);
+    }
+    if (tcp_sink_initialized) {
+        sc_tcp_sink_destroy(&s->tcp_sink);
+    }
+
     if (controller_started) {
         sc_controller_join(&s->controller);
     }
@@ -1071,13 +1086,6 @@ end:
         sc_recorder_destroy(&s->recorder);
     }
 
-    if (tcp_sink_started) {
-        sc_tcp_sink_join(&s->tcp_sink);
-    }
-    if (tcp_sink_initialized) {
-        sc_tcp_sink_destroy(&s->tcp_sink);
-    }
-    
     if (control_forwarder_started) {
         sc_control_forwarder_join(&s->control_forwarder);
     }
