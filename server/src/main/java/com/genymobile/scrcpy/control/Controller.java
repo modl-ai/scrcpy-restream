@@ -870,9 +870,13 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
     }
 
     private void resetVideo() {
-        if (surfaceCapture != null) {
+        // The capture control is only set once the encoder has started; a
+        // reset received before that would NPE (and is unnecessary anyway,
+        // since the stream has not started)
+        CaptureControl captureControl = surfaceCapture != null ? surfaceCapture.getCaptureControl() : null;
+        if (captureControl != null) {
             Ln.i("Video capture reset");
-            surfaceCapture.getCaptureControl().reset(CaptureControl.RESET_REASON_CLIENT_RESET);
+            captureControl.reset(CaptureControl.RESET_REASON_CLIENT_RESET);
         }
     }
 

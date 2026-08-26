@@ -158,22 +158,6 @@ run_tcp_sink(void *data) {
         sc_mutex_unlock(&sink->mutex);
 
         LOGI("TCP sink: client connected");
-
-        // Request a video reset so the client receives a fresh keyframe
-        // immediately. Without this it can only start decoding at the next
-        // periodic keyframe, which on a static screen may never come (some
-        // encoders do not repeat frames, so the frame-count-based keyframe
-        // interval stalls with the content).
-        if (controller) {
-            struct sc_control_msg msg = {
-                .type = SC_CONTROL_MSG_TYPE_RESET_VIDEO,
-            };
-            if (sc_controller_push_msg(controller, &msg)) {
-                LOGI("TCP sink: requested video reset for new client");
-            } else {
-                LOGW("TCP sink: could not request video reset");
-            }
-        }
         
         // Send codec info to the new client
         sc_mutex_lock(&sink->mutex);
@@ -186,12 +170,12 @@ run_tcp_sink(void *data) {
                 sc_tcp_sink_close_client(sink);
                 continue;
             }
-            
+
             // Send cached config packet if available
             sc_mutex_lock(&sink->mutex);
             AVPacket *config_pkt = sink->config_packet;
             sc_mutex_unlock(&sink->mutex);
-            
+
             if (config_pkt) {
                 if (!sc_tcp_sink_send_packet(sink, config_pkt)) {
                     LOGW("TCP sink: failed to send config packet, client disconnected");
@@ -199,6 +183,25 @@ run_tcp_sink(void *data) {
                     continue;
                 }
                 LOGI("TCP sink: sent cached config packet to new client");
+            }
+
+            // The client joined mid-stream: request a video reset so it
+            // receives a fresh keyframe immediately. Otherwise decoding can
+            // only start at the next periodic keyframe, which on a static
+            // screen may effectively never come (some encoders do not repeat
+            // frames, so the frame-count-based keyframe interval stalls).
+            // Only sent for mid-stream joins: before the stream starts the
+            // client gets the initial keyframe anyway, and a reset sent that
+            // early would reach the server before video capture exists.
+            if (controller) {
+                struct sc_control_msg msg = {
+                    .type = SC_CONTROL_MSG_TYPE_RESET_VIDEO,
+                };
+                if (sc_controller_push_msg(controller, &msg)) {
+                    LOGI("TCP sink: requested video reset for new client");
+                } else {
+                    LOGW("TCP sink: could not request video reset");
+                }
             }
         } else {
             // Codec info not yet available, wait for it
